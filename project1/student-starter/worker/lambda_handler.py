@@ -113,8 +113,43 @@ def compute_score(bid, opportunity):
         - What if the category combination is not in RELEVANCE_MAP?
         - What if the timestamp cannot be parsed?
     """
-    # YOUR CODE HERE
-    raise NotImplementedError("Task 1: Implement compute_score")
+    bid_amount = bid.get("bid_amount", 0)
+    try:
+        bid_amount = float(bid_amount)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if bid_amount <= 0:
+        return 0.0
+
+    content_category = opportunity.get("content_category")
+    advertiser_category = bid.get("category")
+    relevance_multiplier = RELEVANCE_MAP.get(
+        (content_category, advertiser_category), 1.0
+    )
+
+    device_type = opportunity.get("device_type")
+    device_bonus = DEVICE_BONUS.get(device_type, 1.0)
+
+    timestamp = opportunity.get("timestamp")
+    time_bonus = 1.0
+    if timestamp:
+        try:
+            # Accept common ISO-8601 strings including UTC 'Z'.
+            normalized = timestamp.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(normalized)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+
+            hour = dt.hour
+            for start_hour, end_hour, bonus in TIME_WINDOWS:
+                if start_hour <= hour < end_hour:
+                    time_bonus = bonus
+                    break
+        except (ValueError, TypeError, AttributeError):
+            time_bonus = 1.0
+
+    return bid_amount * relevance_multiplier * time_bonus * device_bonus
 
 
 # ---------------------------------------------------------------------------
@@ -141,8 +176,39 @@ def select_winner(opportunity):
         - Find the highest score (the winner) and second-highest score
         - Return the result dict with all four fields
     """
-    # YOUR CODE HERE
-    raise NotImplementedError("Task 2: Implement select_winner")
+    bids = opportunity.get("bids", [])
+    if not isinstance(bids, list) or not bids:
+        return None
+
+    scored_bids = []
+    for bid in bids:
+        if not isinstance(bid, dict):
+            continue
+
+        score = compute_score(bid, opportunity)
+        if score <= 0:
+            continue
+
+        scored_bids.append((score, bid))
+
+    if not scored_bids:
+        return None
+
+    scored_bids.sort(key=lambda item: item[0], reverse=True)
+    winning_score, winning_bid = scored_bids[0]
+    second_score = scored_bids[1][0] if len(scored_bids) > 1 else 0.0
+
+    try:
+        winning_bid_amount = float(winning_bid.get("bid_amount", 0))
+    except (TypeError, ValueError):
+        winning_bid_amount = 0.0
+
+    return {
+        "winning_advertiser_id": winning_bid.get("advertiser_id", ""),
+        "winning_bid_amount": winning_bid_amount,
+        "winning_score": winning_score,
+        "score_margin": winning_score - second_score,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -182,8 +248,58 @@ def process_opportunity(opportunity):
 
     TODO: Implement this function.
     """
-    # YOUR CODE HERE
-    raise NotImplementedError("Task 3: Implement process_opportunity")
+    start = time.perf_counter()
+
+    winner = select_winner(opportunity)
+    if winner is None:
+        logger.info(
+            "No valid bids for opportunity_id=%s",
+            opportunity.get("opportunity_id", ""),
+        )
+        return None
+
+    result = {
+        "opportunity_id": opportunity.get("opportunity_id", ""),
+        "content_category": opportunity.get("content_category", ""),
+        "winning_advertiser_id": winner["winning_advertiser_id"],
+        "winning_bid_amount": winner["winning_bid_amount"],
+        "winning_score": winner["winning_score"],
+        "score_margin": winner["score_margin"],
+        "processed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+    if DYNAMO_TABLE_NAME:
+        table = dynamodb.Table(DYNAMO_TABLE_NAME)
+        table.put_item(
+            Item={
+                "opportunity_id": result["opportunity_id"],
+                "content_category": result["content_category"],
+                "winning_advertiser_id": result["winning_advertiser_id"],
+                "winning_bid_amount": Decimal(str(result["winning_bid_amount"])),
+                "winning_score": Decimal(str(result["winning_score"])),
+                "score_margin": Decimal(str(result["score_margin"])),
+                "processed_at": result["processed_at"],
+            }
+        )
+    else:
+        logger.warning("DYNAMO_TABLE_NAME is not set; skipping DynamoDB write")
+
+    if RESULTS_QUEUE_URL:
+        sqs.send_message(
+            QueueUrl=RESULTS_QUEUE_URL,
+            MessageBody=json.dumps(result),
+        )
+    else:
+        logger.warning("RESULTS_QUEUE_URL is not set; skipping SQS publish")
+
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    logger.info(
+        "Processed opportunity_id=%s in %.1f ms",
+        result["opportunity_id"],
+        elapsed_ms,
+    )
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -223,5 +339,27 @@ def lambda_handler(event, context):
 
     TODO: Implement this function.
     """
-    # YOUR CODE HERE
-    raise NotImplementedError("Task 4: Implement lambda_handler")
+    batch_start = time.perf_counter()
+    failures = []
+    records = event.get("Records", [])
+
+    for record in records:
+        message_id = record.get("messageId", "")
+        try:
+            body = record["body"]
+            opportunity = json.loads(body)
+            process_opportunity(opportunity)
+        except Exception:
+            logger.exception("Failed processing messageId=%s", message_id)
+            failures.append({"itemIdentifier": message_id})
+
+    elapsed_ms = (time.perf_counter() - batch_start) * 1000
+    logger.info(
+        "Batch complete. request_id=%s records=%d failures=%d elapsed_ms=%.1f",
+        getattr(context, "aws_request_id", "unknown"),
+        len(records),
+        len(failures),
+        elapsed_ms,
+    )
+
+    return {"batchItemFailures": failures}
